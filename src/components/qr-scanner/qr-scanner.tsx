@@ -1,0 +1,81 @@
+import jsQR from "jsqr";
+import { useEffect, useEffectEvent, useRef, useState, type JSX } from "react";
+
+interface QrScannerProps {
+  onScan(text: string): void;
+  onCancel(): void;
+}
+
+export function QrScanner({ onScan, onCancel }: QrScannerProps): JSX.Element {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [error, setError] = useState<string>();
+  const handleScan = useEffectEvent((text: string) => onScan(text));
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video === null) {
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    let stream: MediaStream | undefined;
+    let frame = 0;
+    let stopped = false;
+
+    const scanFrame = (): void => {
+      if (stopped || context === null) {
+        return;
+      }
+      if (video.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        context.drawImage(video, 0, 0);
+        const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(data, width, height);
+        if (code !== null) {
+          handleScan(code.data);
+          return;
+        }
+      }
+      frame = requestAnimationFrame(scanFrame);
+    };
+
+    const start = async (): Promise<void> => {
+      try {
+        const media = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+        stream = media;
+        if (stopped) {
+          for (const track of media.getTracks()) {
+            track.stop();
+          }
+          return;
+        }
+        video.srcObject = media;
+        await video.play();
+      } catch {
+        setError("Camera unavailable. Paste the code instead.");
+        return;
+      }
+      scanFrame();
+    };
+
+    void start();
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(frame);
+      for (const track of stream?.getTracks() ?? []) {
+        track.stop();
+      }
+    };
+  }, []);
+
+  return (
+    <div className="qr-scanner">
+      <video ref={videoRef} muted playsInline />
+      {error !== undefined && <p className="error" role="alert">{error}</p>}
+      <button type="button" onClick={onCancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
