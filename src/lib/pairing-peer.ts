@@ -4,6 +4,8 @@ const ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
 const CHANNEL_LABEL = "chat";
 // ICE can report "failed" and still open the channel a moment later, so wait before giving up.
 const FAIL_GRACE_MS = 5000;
+// Mobile networks can stall STUN for many seconds; send whatever candidates are ready by then.
+const GATHER_TIMEOUT_MS = 3000;
 
 export interface PairingPeerParams {
   onOpen(): void;
@@ -41,6 +43,10 @@ export class PairingPeer {
   }
 
   async acceptAnswer(code: string): Promise<void> {
+    // The answer was already applied, e.g. the same code was scanned or pasted twice.
+    if (this.connection.signalingState !== "have-local-offer") {
+      return;
+    }
     await this.connection.setRemoteDescription(await decodeDescription(code));
   }
 
@@ -71,9 +77,14 @@ export class PairingPeer {
   private async gatherLocalDescription(): Promise<string> {
     if (this.connection.iceGatheringState !== "complete") {
       await new Promise<void>((resolve) => {
+        const finish = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, GATHER_TIMEOUT_MS);
         this.connection.addEventListener("icegatheringstatechange", () => {
           if (this.connection.iceGatheringState === "complete") {
-            resolve();
+            finish();
           }
         });
       });
