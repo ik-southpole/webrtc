@@ -56,6 +56,12 @@
     <p>Status: <span id="status">idle</span> · RTT: <span id="rtt">–</span></p>
 
     <section>
+      <h2>Network</h2>
+      <label>
+        <input id="local-only" type="checkbox" />
+        Same local network (both devices on one router): skip STUN, so only LAN
+        addresses are offered
+      </label>
       <h2>ICE servers (JSON)</h2>
       <textarea id="ice-servers" rows="2">
 [{ "urls": "stun:stun.l.google.com:19302" }]</textarea>
@@ -180,11 +186,16 @@
         }
       }
 
-      // Tokens: the full SDP, with all ICE candidates, as base64 JSON
+      // Tokens: the full SDP, with all ICE candidates, as base64 JSON; the
+      // offer also carries the local-only choice so device B follows it.
 
-      function encodeToken(description) {
+      function encodeToken(description, localOnly) {
         return btoa(
-          JSON.stringify({ type: description.type, sdp: description.sdp }),
+          JSON.stringify({
+            type: description.type,
+            sdp: description.sdp,
+            localOnly,
+          }),
         );
       }
 
@@ -215,11 +226,16 @@
 
       function createPeerConnection() {
         let iceServers;
-        try {
-          iceServers = JSON.parse($("ice-servers").value);
-        } catch (error) {
-          logError("invalid ICE servers JSON, using none", error);
+        if ($("local-only").checked) {
+          log("local network mode: no ICE servers, host candidates only");
           iceServers = [];
+        } else {
+          try {
+            iceServers = JSON.parse($("ice-servers").value);
+          } catch (error) {
+            logError("invalid ICE servers JSON, using none", error);
+            iceServers = [];
+          }
         }
         log("creating RTCPeerConnection", { iceServers });
         pc = new RTCPeerConnection({ iceServers });
@@ -438,7 +454,10 @@
           await waitForIceGathering();
           const { sdp } = pc.localDescription;
           log("offer ready", summarizeSdp(sdp));
-          $("offer-out").value = encodeToken(pc.localDescription);
+          $("offer-out").value = encodeToken(
+            pc.localDescription,
+            $("local-only").checked,
+          );
           setStatus("waiting for answer");
         } catch (error) {
           logError("failed to create offer", error);
@@ -470,6 +489,10 @@
       $("create-answer").addEventListener("click", async () => {
         try {
           const offer = decodeToken($("offer-in").value, "offer");
+          if (offer.localOnly) {
+            log("offer is in local network mode, following it");
+            $("local-only").checked = true;
+          }
           createPeerConnection();
           log("applying offer", summarizeSdp(offer.sdp));
           await pc.setRemoteDescription(offer);
@@ -478,7 +501,10 @@
           await waitForIceGathering();
           const { sdp } = pc.localDescription;
           log("answer ready", summarizeSdp(sdp));
-          $("answer-out").value = encodeToken(pc.localDescription);
+          $("answer-out").value = encodeToken(
+            pc.localDescription,
+            $("local-only").checked,
+          );
           setStatus("waiting for device A to connect");
         } catch (error) {
           logError("failed to create answer", error);
