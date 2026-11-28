@@ -83,11 +83,11 @@ button:disabled {
   color: #c00;
 }
 
-.qr-code {
+.qr-code svg {
   align-self: center;
   width: 100%;
   max-width: 320px;
-  image-rendering: pixelated;
+  height: auto;
 }
 
 .qr-scanner {

@@ -40,9 +40,11 @@ export default function App(): JSX.Element {
         </>
       )}
 
-      {status === PairingStatus.Hosting && (
+      {status === PairingStatus.Hosting && code === "" && <p>Preparing code…</p>}
+
+      {status === PairingStatus.Hosting && code !== "" && (
         <>
-          {code !== "" && <CodeBox label="Have the other device scan this code" value={code} />}
+          <CodeBox label="Have the other device scan this code" value={code} />
           {scanning ? (
             <QrScanner
               onScan={(text) => {
@@ -59,6 +61,8 @@ export default function App(): JSX.Element {
           <PasteCode label="Or paste the code the other device sends back" buttonLabel="Connect" onSubmit={connect} />
         </>
       )}
+
+      {status === PairingStatus.Answering && code === "" && <p>Preparing code…</p>}
 
       {status === PairingStatus.Answering && code !== "" && (
         <>

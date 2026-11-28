@@ -6,14 +6,14 @@ interface QrCodeProps {
 }
 
 export function QrCode({ value }: QrCodeProps): JSX.Element {
-  const [src, setSrc] = useState<string>();
+  const [svg, setSvg] = useState<string>();
 
   useEffect(() => {
     let active = true;
     async function render(): Promise<void> {
-      const url = await QRCode.toDataURL(value, { errorCorrectionLevel: "M", margin: 2, width: 320 });
+      const markup = await QRCode.toString(value, { type: "svg", errorCorrectionLevel: "M", margin: 2 });
       if (active) {
-        setSrc(url);
+        setSvg(markup);
       }
     }
     void render();
@@ -22,8 +22,10 @@ export function QrCode({ value }: QrCodeProps): JSX.Element {
     };
   }, [value]);
 
-  if (src === undefined) {
+  if (svg === undefined) {
     return <p>Generating QR code…</p>;
   }
-  return <img className="qr-code" src={src} alt="Pairing QR code" />;
+  return (
+    <div className="qr-code" role="img" aria-label="Pairing QR code" dangerouslySetInnerHTML={{ __html: svg }} />
+  );
 }
