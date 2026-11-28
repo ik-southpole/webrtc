@@ -86,7 +86,7 @@ button:disabled {
 .qr-code svg {
   align-self: center;
   width: 100%;
-  max-width: 320px;
+  max-width: min(90vw, 560px);
   height: auto;
 }
 

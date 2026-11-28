@@ -50,7 +50,9 @@ export function QrScanner({ onScan, onCancel }: QrScannerProps): JSX.Element {
 
     const start = async (): Promise<void> => {
       try {
-        const media = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+        const media = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
+        });
         stream = media;
         if (stopped) {
           for (const track of media.getTracks()) {
