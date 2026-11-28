@@ -34,14 +34,14 @@ export class PairingPeer {
 
   async acceptOffer(code: string): Promise<string> {
     this.connection.addEventListener("datachannel", ({ channel }) => this.attachChannel(channel));
-    await this.connection.setRemoteDescription(decodeDescription(code));
+    await this.connection.setRemoteDescription(await decodeDescription(code));
     const answer = await this.connection.createAnswer();
     await this.connection.setLocalDescription(answer);
     return this.gatherLocalDescription();
   }
 
   async acceptAnswer(code: string): Promise<void> {
-    await this.connection.setRemoteDescription(decodeDescription(code));
+    await this.connection.setRemoteDescription(await decodeDescription(code));
   }
 
   send(text: string): void {
