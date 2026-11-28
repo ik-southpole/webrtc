@@ -1,12 +1,457 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Device pairing</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebRTC ping-pong</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 760px;
+        margin: 1rem auto;
+        padding: 0 1rem;
+      }
+      section {
+        border: 1px solid #ccc;
+        border-radius: 6px;
+        padding: 0.75rem;
+        margin-bottom: 1rem;
+      }
+      h2 {
+        font-size: 1rem;
+        margin: 0 0 0.5rem;
+      }
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        font-family: ui-monospace, monospace;
+        font-size: 12px;
+      }
+      button {
+        margin: 0.25rem 0.25rem 0.25rem 0;
+      }
+      #status {
+        font-weight: bold;
+      }
+      #log {
+        height: 320px;
+        overflow: auto;
+        background: #111;
+        color: #ddd;
+        font-size: 12px;
+        padding: 0.5rem;
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+      .error {
+        color: #f77;
+      }
+      [hidden] {
+        display: none;
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <h1>WebRTC ping-pong</h1>
+    <p>Status: <span id="status">idle</span> · RTT: <span id="rtt">–</span></p>
+
+    <section>
+      <h2>ICE servers (JSON)</h2>
+      <textarea id="ice-servers" rows="2">
+[{ "urls": "stun:stun.l.google.com:19302" }]</textarea>
+    </section>
+
+    <section id="choose">
+      <h2>1. Pick a role</h2>
+      <button id="start-offer">Device A: create offer</button>
+      <button id="start-answer">Device B: join with an offer</button>
+    </section>
+
+    <section id="offer-side" hidden>
+      <h2>2. Send this offer to device B</h2>
+      <textarea id="offer-out" rows="4" readonly></textarea>
+      <button id="copy-offer">Copy offer</button>
+      <h2>3. Paste device B's answer</h2>
+      <textarea id="answer-in" rows="4"></textarea>
+      <button id="accept-answer">Connect</button>
+    </section>
+
+    <section id="answer-side" hidden>
+      <h2>2. Paste device A's offer</h2>
+      <textarea id="offer-in" rows="4"></textarea>
+      <button id="create-answer">Create answer</button>
+      <h2>3. Send this answer back to device A</h2>
+      <textarea id="answer-out" rows="4" readonly></textarea>
+      <button id="copy-answer">Copy answer</button>
+    </section>
+
+    <section>
+      <h2>Ping-pong</h2>
+      <button id="ping" disabled>Send ping</button>
+      <label
+        ><input id="auto-ping" type="checkbox" checked /> auto-ping every
+        second</label
+      >
+    </section>
+
+    <section>
+      <h2>Log</h2>
+      <button id="copy-log">Copy log</button>
+      <button id="clear-log">Clear log</button>
+      <div id="log"></div>
+    </section>
+
+    <script type="module">
+      const $ = (id) => document.getElementById(id);
+      const startedAt = performance.now();
+      const logLines = [];
+      let pc;
+      let channel;
+      let pingSeq = 0;
+      let pingTimer;
+      const pingSentAt = new Map();
+
+      // Logging
+
+      function log(message, data, isError = false) {
+        const time = ((performance.now() - startedAt) / 1000)
+          .toFixed(3)
+          .padStart(8);
+        const line = `${time}s ${message}${data === undefined ? "" : " " + JSON.stringify(data)}`;
+        logLines.push(line);
+        const div = document.createElement("div");
+        div.textContent = line;
+        if (isError) {
+          div.className = "error";
+        }
+        const logEl = $("log");
+        logEl.append(div);
+        logEl.scrollTop = logEl.scrollHeight;
+        (isError ? console.error : console.log)(line);
+      }
+
+      function logError(message, error) {
+        log(
+          message,
+          { name: error?.name, message: error?.message ?? String(error) },
+          true,
+        );
+      }
+
+      function setStatus(status) {
+        $("status").textContent = status;
+      }
+
+      window.addEventListener("error", (event) =>
+        logError("window error", event.error ?? event.message),
+      );
+      window.addEventListener("unhandledrejection", (event) =>
+        logError("unhandled rejection", event.reason),
+      );
+
+      log("page loaded", {
+        userAgent: navigator.userAgent,
+        secureContext: window.isSecureContext,
+      });
+
+      // Clipboard
+
+      async function copy(text, label) {
+        try {
+          await navigator.clipboard.writeText(text);
+          log(`${label} copied to clipboard`);
+        } catch (error) {
+          // Clipboard API is unavailable on insecure origins, e.g. http:// on a LAN IP.
+          const area = document.createElement("textarea");
+          area.value = text;
+          document.body.append(area);
+          area.select();
+          const copied = document.execCommand("copy");
+          area.remove();
+          if (copied) {
+            log(`${label} copied to clipboard (fallback)`);
+          } else {
+            logError(
+              `could not copy ${label}, select and copy it manually`,
+              error,
+            );
+          }
+        }
+      }
+
+      // Tokens: the full SDP, with all ICE candidates, as base64 JSON
+
+      function encodeToken(description) {
+        return btoa(
+          JSON.stringify({ type: description.type, sdp: description.sdp }),
+        );
+      }
+
+      function decodeToken(token, expectedType) {
+        const description = JSON.parse(atob(token.trim()));
+        if (
+          description.type !== expectedType ||
+          typeof description.sdp !== "string"
+        ) {
+          throw new Error(
+            `expected an ${expectedType} token, got "${description.type}"`,
+          );
+        }
+        return description;
+      }
+
+      function summarizeSdp(sdp) {
+        const candidates = [];
+        for (const line of sdp.split(/\r?\n/)) {
+          if (line.startsWith("a=candidate:")) {
+            candidates.push(line.slice(2));
+          }
+        }
+        return { length: sdp.length, candidates };
+      }
+
+      // Peer connection
+
+      function createPeerConnection() {
+        let iceServers;
+        try {
+          iceServers = JSON.parse($("ice-servers").value);
+        } catch (error) {
+          logError("invalid ICE servers JSON, using none", error);
+          iceServers = [];
+        }
+        log("creating RTCPeerConnection", { iceServers });
+        pc = new RTCPeerConnection({ iceServers });
+
+        pc.addEventListener("signalingstatechange", () =>
+          log("signaling state", pc.signalingState),
+        );
+        pc.addEventListener("icegatheringstatechange", () =>
+          log("ICE gathering state", pc.iceGatheringState),
+        );
+        pc.addEventListener("iceconnectionstatechange", () =>
+          log("ICE connection state", pc.iceConnectionState),
+        );
+        pc.addEventListener("connectionstatechange", () => {
+          log("connection state", pc.connectionState);
+          setStatus(pc.connectionState);
+          if (pc.connectionState === "connected") {
+            logSelectedCandidatePair();
+          }
+        });
+        pc.addEventListener("icecandidate", ({ candidate }) => {
+          if (candidate === null) {
+            log("ICE candidate gathering finished");
+            return;
+          }
+          const { type, protocol, address, port, relatedAddress } = candidate;
+          log("local ICE candidate", {
+            type,
+            protocol,
+            address,
+            port,
+            relatedAddress,
+          });
+        });
+        pc.addEventListener(
+          "icecandidateerror",
+          ({ url, errorCode, errorText, address, port }) => {
+            log(
+              "ICE candidate error",
+              { url, errorCode, errorText, address, port },
+              true,
+            );
+          },
+        );
+        pc.addEventListener("datachannel", (event) =>
+          setUpChannel(event.channel),
+        );
+      }
+
+      async function logSelectedCandidatePair() {
+        const stats = await pc.getStats();
+        for (const report of stats.values()) {
+          if (report.type === "transport" && report.selectedCandidatePairId) {
+            const pair = stats.get(report.selectedCandidatePairId);
+            const local = stats.get(pair.localCandidateId);
+            const remote = stats.get(pair.remoteCandidateId);
+            log("selected candidate pair", {
+              local: {
+                type: local?.candidateType,
+                protocol: local?.protocol,
+                address: local?.address,
+                port: local?.port,
+              },
+              remote: {
+                type: remote?.candidateType,
+                protocol: remote?.protocol,
+                address: remote?.address,
+                port: remote?.port,
+              },
+            });
+          }
+        }
+      }
+
+      // Waits for all candidates, so the token works without trickle ICE.
+      async function waitForIceGathering() {
+        if (pc.iceGatheringState === "complete") {
+          return;
+        }
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            log(
+              "ICE gathering timed out after 10s, using the candidates gathered so far",
+              undefined,
+              true,
+            );
+            resolve();
+          }, 10_000);
+          pc.addEventListener("icegatheringstatechange", () => {
+            if (pc.iceGatheringState === "complete") {
+              clearTimeout(timer);
+              resolve();
+            }
+          });
+        });
+      }
+
+      // Data channel
+
+      function setUpChannel(dataChannel) {
+        channel = dataChannel;
+        log("data channel", {
+          label: channel.label,
+          readyState: channel.readyState,
+        });
+        channel.addEventListener("open", () => {
+          log("data channel open");
+          setStatus("connected, channel open");
+          $("ping").disabled = false;
+          startAutoPing();
+        });
+        channel.addEventListener("close", () => {
+          log("data channel closed", undefined, true);
+          setStatus("channel closed");
+          $("ping").disabled = true;
+          clearInterval(pingTimer);
+        });
+        channel.addEventListener("error", (event) =>
+          logError("data channel error", event.error),
+        );
+        channel.addEventListener("message", ({ data }) => {
+          const message = JSON.parse(data);
+          if (message.op === "ping") {
+            log("received ping, sending pong", { seq: message.seq });
+            channel.send(JSON.stringify({ op: "pong", seq: message.seq }));
+          } else if (message.op === "pong") {
+            const rtt = performance.now() - pingSentAt.get(message.seq);
+            pingSentAt.delete(message.seq);
+            $("rtt").textContent = `${rtt.toFixed(1)} ms`;
+            log("received pong", {
+              seq: message.seq,
+              rttMs: Number(rtt.toFixed(1)),
+            });
+          }
+        });
+      }
+
+      function sendPing() {
+        if (channel?.readyState !== "open") {
+          return;
+        }
+        const seq = pingSeq++;
+        pingSentAt.set(seq, performance.now());
+        channel.send(JSON.stringify({ op: "ping", seq }));
+        log("sent ping", { seq });
+      }
+
+      function startAutoPing() {
+        clearInterval(pingTimer);
+        if ($("auto-ping").checked) {
+          pingTimer = setInterval(sendPing, 1000);
+        }
+      }
+
+      // Device A: offer
+
+      $("start-offer").addEventListener("click", async () => {
+        $("choose").hidden = true;
+        $("offer-side").hidden = false;
+        try {
+          createPeerConnection();
+          setUpChannel(pc.createDataChannel("ping-pong"));
+          await pc.setLocalDescription(await pc.createOffer());
+          setStatus("gathering ICE candidates");
+          await waitForIceGathering();
+          const { sdp } = pc.localDescription;
+          log("offer ready", summarizeSdp(sdp));
+          $("offer-out").value = encodeToken(pc.localDescription);
+          setStatus("waiting for answer");
+        } catch (error) {
+          logError("failed to create offer", error);
+        }
+      });
+
+      $("copy-offer").addEventListener("click", () =>
+        copy($("offer-out").value, "offer"),
+      );
+
+      $("accept-answer").addEventListener("click", async () => {
+        try {
+          const answer = decodeToken($("answer-in").value, "answer");
+          log("applying answer", summarizeSdp(answer.sdp));
+          await pc.setRemoteDescription(answer);
+          setStatus("connecting");
+        } catch (error) {
+          logError("failed to apply answer", error);
+        }
+      });
+
+      // Device B: answer
+
+      $("start-answer").addEventListener("click", () => {
+        $("choose").hidden = true;
+        $("answer-side").hidden = false;
+      });
+
+      $("create-answer").addEventListener("click", async () => {
+        try {
+          const offer = decodeToken($("offer-in").value, "offer");
+          createPeerConnection();
+          log("applying offer", summarizeSdp(offer.sdp));
+          await pc.setRemoteDescription(offer);
+          await pc.setLocalDescription(await pc.createAnswer());
+          setStatus("gathering ICE candidates");
+          await waitForIceGathering();
+          const { sdp } = pc.localDescription;
+          log("answer ready", summarizeSdp(sdp));
+          $("answer-out").value = encodeToken(pc.localDescription);
+          setStatus("waiting for device A to connect");
+        } catch (error) {
+          logError("failed to create answer", error);
+        }
+      });
+
+      $("copy-answer").addEventListener("click", () =>
+        copy($("answer-out").value, "answer"),
+      );
+
+      // Controls
+
+      $("ping").addEventListener("click", sendPing);
+      $("auto-ping").addEventListener("change", () => {
+        if (channel?.readyState === "open") {
+          startAutoPing();
+        }
+      });
+      $("copy-log").addEventListener("click", () =>
+        copy(logLines.join("\n"), "log"),
+      );
+      $("clear-log").addEventListener("click", () => {
+        logLines.length = 0;
+        $("log").replaceChildren();
+      });
+    </script>
   </body>
 </html>
