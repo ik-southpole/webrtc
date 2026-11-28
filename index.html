@@ -109,6 +109,7 @@
       let channel;
       let pingSeq = 0;
       let pingTimer;
+      let pairsTimer;
       const pingSentAt = new Map();
 
       // Logging
@@ -229,9 +230,10 @@
         pc.addEventListener("icegatheringstatechange", () =>
           log("ICE gathering state", pc.iceGatheringState),
         );
-        pc.addEventListener("iceconnectionstatechange", () =>
-          log("ICE connection state", pc.iceConnectionState),
-        );
+        pc.addEventListener("iceconnectionstatechange", () => {
+          log("ICE connection state", pc.iceConnectionState);
+          watchIceChecks();
+        });
         pc.addEventListener("connectionstatechange", () => {
           log("connection state", pc.connectionState);
           setStatus(pc.connectionState);
@@ -268,28 +270,78 @@
         );
       }
 
+      function describeCandidate(candidate) {
+        if (candidate === undefined) {
+          return undefined;
+        }
+        const { candidateType, protocol, address, port } = candidate;
+        // Chrome hides mDNS host addresses in stats.
+        return `${candidateType} ${protocol} ${address || "(hidden)"}:${port}`;
+      }
+
       async function logSelectedCandidatePair() {
         const stats = await pc.getStats();
         for (const report of stats.values()) {
           if (report.type === "transport" && report.selectedCandidatePairId) {
             const pair = stats.get(report.selectedCandidatePairId);
-            const local = stats.get(pair.localCandidateId);
-            const remote = stats.get(pair.remoteCandidateId);
             log("selected candidate pair", {
-              local: {
-                type: local?.candidateType,
-                protocol: local?.protocol,
-                address: local?.address,
-                port: local?.port,
-              },
-              remote: {
-                type: remote?.candidateType,
-                protocol: remote?.protocol,
-                address: remote?.address,
-                port: remote?.port,
-              },
+              local: describeCandidate(stats.get(pair.localCandidateId)),
+              remote: describeCandidate(stats.get(pair.remoteCandidateId)),
             });
           }
+        }
+      }
+
+      // Connectivity check counters per pair show which direction is blocked:
+      // requests sent without responses received means ours are lost or
+      // unanswered; no requests received means theirs never reach us.
+      async function logCandidatePairs(reason) {
+        const stats = await pc.getStats();
+        let pairCount = 0;
+        for (const report of stats.values()) {
+          if (report.type !== "candidate-pair") {
+            continue;
+          }
+          pairCount++;
+          const {
+            localCandidateId,
+            remoteCandidateId,
+            state,
+            nominated,
+            requestsSent,
+            requestsReceived,
+            responsesSent,
+            responsesReceived,
+          } = report;
+          log(`candidate pair (${reason})`, {
+            local: describeCandidate(stats.get(localCandidateId)),
+            remote: describeCandidate(stats.get(remoteCandidateId)),
+            state,
+            nominated,
+            requestsSent,
+            requestsReceived,
+            responsesSent,
+            responsesReceived,
+          });
+        }
+        if (pairCount === 0) {
+          log(`no candidate pairs (${reason})`, undefined, true);
+        }
+      }
+
+      function watchIceChecks() {
+        const { iceConnectionState } = pc;
+        if (iceConnectionState === "checking" && pairsTimer === undefined) {
+          pairsTimer = setInterval(() => logCandidatePairs("checking"), 5000);
+        } else if (iceConnectionState !== "checking") {
+          clearInterval(pairsTimer);
+          pairsTimer = undefined;
+        }
+        if (
+          iceConnectionState === "failed" ||
+          iceConnectionState === "disconnected"
+        ) {
+          logCandidatePairs(iceConnectionState);
         }
       }
 
