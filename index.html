@@ -49,6 +49,27 @@
       [hidden] {
         display: none;
       }
+      .qr svg {
+        width: min(320px, 100%);
+        height: auto;
+      }
+      #scanner {
+        position: fixed;
+        inset: 0;
+        background: rgb(0 0 0 / 85%);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 1rem;
+      }
+      #scanner[hidden] {
+        display: none;
+      }
+      #scanner video {
+        max-width: 90vw;
+        max-height: 70vh;
+      }
     </style>
   </head>
   <body>
@@ -57,11 +78,15 @@
 
     <section>
       <h2>Network</h2>
-      <label>
-        <input id="local-only" type="checkbox" />
-        Same local network (both devices on one router): skip STUN, so only LAN
-        addresses are offered
-      </label>
+      <p>
+        <label>
+          My LAN IP (optional):
+          <input id="lan-ip" placeholder="192.168.1.x" size="15" />
+        </label>
+        replaces this device's hidden <code>*.local</code> address in the token,
+        for networks where it can't be looked up; find it in System Settings →
+        Wi-Fi → Details
+      </p>
       <h2>ICE servers (JSON)</h2>
       <textarea id="ice-servers" rows="2">
 [{ "urls": "stun:stun.l.google.com:19302" }]</textarea>
@@ -74,22 +99,31 @@
     </section>
 
     <section id="offer-side" hidden>
-      <h2>2. Send this offer to device B</h2>
+      <h2>2. Show or send this offer to device B</h2>
+      <div id="offer-qr" class="qr"></div>
       <textarea id="offer-out" rows="4" readonly></textarea>
       <button id="copy-offer">Copy offer</button>
-      <h2>3. Paste device B's answer</h2>
+      <h2>3. Scan or paste device B's answer</h2>
+      <button id="scan-answer">Scan QR</button>
       <textarea id="answer-in" rows="4"></textarea>
       <button id="accept-answer">Connect</button>
     </section>
 
     <section id="answer-side" hidden>
-      <h2>2. Paste device A's offer</h2>
+      <h2>2. Scan or paste device A's offer</h2>
+      <button id="scan-offer">Scan QR</button>
       <textarea id="offer-in" rows="4"></textarea>
       <button id="create-answer">Create answer</button>
-      <h2>3. Send this answer back to device A</h2>
+      <h2>3. Show or send this answer back to device A</h2>
+      <div id="answer-qr" class="qr"></div>
       <textarea id="answer-out" rows="4" readonly></textarea>
       <button id="copy-answer">Copy answer</button>
     </section>
+
+    <div id="scanner" hidden>
+      <video id="scanner-video" muted playsinline></video>
+      <button id="scanner-cancel">Cancel</button>
+    </div>
 
     <section>
       <h2>Ping-pong</h2>
@@ -108,6 +142,9 @@
     </section>
 
     <script type="module">
+      import QRCode from "https://esm.sh/qrcode@1.5.4";
+      import jsQR from "https://esm.sh/jsqr@1.4.0";
+
       const $ = (id) => document.getElementById(id);
       const startedAt = performance.now();
       const logLines = [];
@@ -186,21 +223,33 @@
         }
       }
 
-      // Tokens: the full SDP, with all ICE candidates, as base64 JSON; the
-      // offer also carries the local-only choice so device B follows it.
+      // Tokens: the full SDP, with all ICE candidates, as deflated base64
+      // JSON; deflate shrinks it by about a third, keeping the QR code small.
 
-      function encodeToken(description, localOnly) {
-        return btoa(
-          JSON.stringify({
-            type: description.type,
-            sdp: description.sdp,
-            localOnly,
-          }),
+      async function encodeToken({ type, sdp }) {
+        const compressed = new Blob([JSON.stringify({ type, sdp })])
+          .stream()
+          .pipeThrough(new CompressionStream("deflate-raw"));
+        const bytes = new Uint8Array(
+          await new Response(compressed).arrayBuffer(),
         );
+        let binary = "";
+        for (const byte of bytes) {
+          binary += String.fromCharCode(byte);
+        }
+        return btoa(binary);
       }
 
-      function decodeToken(token, expectedType) {
-        const description = JSON.parse(atob(token.trim()));
+      async function decodeToken(token, expectedType) {
+        const binary = atob(token.trim());
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index++) {
+          bytes[index] = binary.charCodeAt(index);
+        }
+        const decompressed = new Blob([bytes])
+          .stream()
+          .pipeThrough(new DecompressionStream("deflate-raw"));
+        const description = JSON.parse(await new Response(decompressed).text());
         if (
           description.type !== expectedType ||
           typeof description.sdp !== "string"
@@ -210,6 +259,76 @@
           );
         }
         return description;
+      }
+
+      // QR codes
+
+      async function showQr(elementId, token) {
+        $(elementId).innerHTML = await QRCode.toString(token, {
+          type: "svg",
+          errorCorrectionLevel: "M",
+          margin: 2,
+        });
+        log("QR code ready", { tokenLength: token.length });
+      }
+
+      let stopScanner;
+
+      // Scans camera frames with jsQR until a code is found or Cancel is
+      // pressed; resolves with the code's text, or undefined when cancelled.
+      async function scanQr() {
+        const video = $("scanner-video");
+        let stream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "environment" },
+          });
+        } catch (error) {
+          logError("camera unavailable, paste the token instead", error);
+          return undefined;
+        }
+        log("camera started, scanning for a QR code");
+        $("scanner").hidden = false;
+        video.srcObject = stream;
+        await video.play();
+        const canvas = document.createElement("canvas");
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        const text = await new Promise((resolve) => {
+          let frame;
+          stopScanner = () => {
+            cancelAnimationFrame(frame);
+            resolve(undefined);
+          };
+          function scanFrame() {
+            if (video.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA) {
+              canvas.width = video.videoWidth;
+              canvas.height = video.videoHeight;
+              context.drawImage(video, 0, 0);
+              const { data, width, height } = context.getImageData(
+                0,
+                0,
+                canvas.width,
+                canvas.height,
+              );
+              const code = jsQR(data, width, height);
+              if (code !== null) {
+                resolve(code.data);
+                return;
+              }
+            }
+            frame = requestAnimationFrame(scanFrame);
+          }
+          scanFrame();
+        });
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        video.srcObject = null;
+        $("scanner").hidden = true;
+        log(text === undefined ? "scan cancelled" : "QR code scanned", {
+          tokenLength: text?.length,
+        });
+        return text;
       }
 
       function summarizeSdp(sdp) {
@@ -222,20 +341,32 @@
         return { length: sdp.length, candidates };
       }
 
+      // Chrome hides host addresses behind random *.local names that the
+      // other device resolves over mDNS; where that fails, the typed LAN IP
+      // takes their place, on the same port.
+      function withLanIp(description) {
+        const lanIp = $("lan-ip").value.trim();
+        const { type, sdp } = description;
+        if (lanIp === "") {
+          return { type, sdp };
+        }
+        if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(lanIp)) {
+          log("ignoring LAN IP, not an IPv4 address", { lanIp }, true);
+          return { type, sdp };
+        }
+        log("replacing *.local host addresses with LAN IP", { lanIp });
+        return { type, sdp: sdp.replace(/[\w-]+\.local\b/g, lanIp) };
+      }
+
       // Peer connection
 
       function createPeerConnection() {
         let iceServers;
-        if ($("local-only").checked) {
-          log("local network mode: no ICE servers, host candidates only");
+        try {
+          iceServers = JSON.parse($("ice-servers").value);
+        } catch (error) {
+          logError("invalid ICE servers JSON, using none", error);
           iceServers = [];
-        } else {
-          try {
-            iceServers = JSON.parse($("ice-servers").value);
-          } catch (error) {
-            logError("invalid ICE servers JSON, using none", error);
-            iceServers = [];
-          }
         }
         log("creating RTCPeerConnection", { iceServers });
         pc = new RTCPeerConnection({ iceServers });
@@ -452,12 +583,11 @@
           await pc.setLocalDescription(await pc.createOffer());
           setStatus("gathering ICE candidates");
           await waitForIceGathering();
-          const { sdp } = pc.localDescription;
-          log("offer ready", summarizeSdp(sdp));
-          $("offer-out").value = encodeToken(
-            pc.localDescription,
-            $("local-only").checked,
-          );
+          const offer = withLanIp(pc.localDescription);
+          log("offer ready", summarizeSdp(offer.sdp));
+          const token = await encodeToken(offer);
+          $("offer-out").value = token;
+          await showQr("offer-qr", token);
           setStatus("waiting for answer");
         } catch (error) {
           logError("failed to create offer", error);
@@ -468,14 +598,24 @@
         copy($("offer-out").value, "offer"),
       );
 
-      $("accept-answer").addEventListener("click", async () => {
+      async function acceptAnswer() {
         try {
-          const answer = decodeToken($("answer-in").value, "answer");
+          const answer = await decodeToken($("answer-in").value, "answer");
           log("applying answer", summarizeSdp(answer.sdp));
           await pc.setRemoteDescription(answer);
           setStatus("connecting");
         } catch (error) {
           logError("failed to apply answer", error);
+        }
+      }
+
+      $("accept-answer").addEventListener("click", acceptAnswer);
+
+      $("scan-answer").addEventListener("click", async () => {
+        const token = await scanQr();
+        if (token !== undefined) {
+          $("answer-in").value = token;
+          await acceptAnswer();
         }
       });
 
@@ -486,28 +626,33 @@
         $("answer-side").hidden = false;
       });
 
-      $("create-answer").addEventListener("click", async () => {
+      async function createAnswer() {
         try {
-          const offer = decodeToken($("offer-in").value, "offer");
-          if (offer.localOnly) {
-            log("offer is in local network mode, following it");
-            $("local-only").checked = true;
-          }
+          const offer = await decodeToken($("offer-in").value, "offer");
           createPeerConnection();
           log("applying offer", summarizeSdp(offer.sdp));
           await pc.setRemoteDescription(offer);
           await pc.setLocalDescription(await pc.createAnswer());
           setStatus("gathering ICE candidates");
           await waitForIceGathering();
-          const { sdp } = pc.localDescription;
-          log("answer ready", summarizeSdp(sdp));
-          $("answer-out").value = encodeToken(
-            pc.localDescription,
-            $("local-only").checked,
-          );
+          const answer = withLanIp(pc.localDescription);
+          log("answer ready", summarizeSdp(answer.sdp));
+          const token = await encodeToken(answer);
+          $("answer-out").value = token;
+          await showQr("answer-qr", token);
           setStatus("waiting for device A to connect");
         } catch (error) {
           logError("failed to create answer", error);
+        }
+      }
+
+      $("create-answer").addEventListener("click", createAnswer);
+
+      $("scan-offer").addEventListener("click", async () => {
+        const token = await scanQr();
+        if (token !== undefined) {
+          $("offer-in").value = token;
+          await createAnswer();
         }
       });
 
@@ -517,6 +662,7 @@
 
       // Controls
 
+      $("scanner-cancel").addEventListener("click", () => stopScanner?.());
       $("ping").addEventListener("click", sendPing);
       $("auto-ping").addEventListener("change", () => {
         if (channel?.readyState === "open") {
