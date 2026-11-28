@@ -6,6 +6,14 @@ interface QrScannerProps {
   onCancel(): void;
 }
 
+function describeCameraError(cause: unknown): string {
+  if (!window.isSecureContext) {
+    return "Camera needs an HTTPS address. Open the GitHub Pages link instead.";
+  }
+  const name = cause instanceof Error ? cause.name : "unknown";
+  return `Camera unavailable (${name}). Paste the code instead.`;
+}
+
 export function QrScanner({ onScan, onCancel }: QrScannerProps): JSX.Element {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [error, setError] = useState<string>();
@@ -52,8 +60,8 @@ export function QrScanner({ onScan, onCancel }: QrScannerProps): JSX.Element {
         }
         video.srcObject = media;
         await video.play();
-      } catch {
-        setError("Camera unavailable. Paste the code instead.");
+      } catch (cause) {
+        setError(describeCameraError(cause));
         return;
       }
       scanFrame();
